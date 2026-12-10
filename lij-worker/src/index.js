@@ -174,12 +174,128 @@ async function backupDigestV2(action, nonceHex, pubkeyHex, fingerprintHex, versi
 // Verify a server-issued nonce + secp256k1 signature for `action` over the
 // digest. Single-use: the challenge is deleted on success by the caller.
 // 0.18.0: `bind` = { fingerprint, version } verifies the v2 digest over the copy instead of the v1 one.
+// 0.27.0 (S76, DP 2026-12-07 13:50 "Go on F"): THE MOVE'S SIGNED TEXT. Each of the two keys signs
+// sha256("lij-backup-v3" || "backup-move" || its nonce || its public key || the OTHER key's name (32 bytes)).
+// So the old key says "my copy goes to that name" and the new key says "I take over from that name"; neither
+// signature is of any use with another partner.
+const BACKUP_DOMAIN_V3 = new TextEncoder().encode('lij-backup-v3');
+async function backupDigestMove(nonceHex, pubkeyHex, otherNameHex) {
+  const actionB = new TextEncoder().encode('backup-move');
+  const nonceB = hexToBytes(nonceHex), pubkeyB = hexToBytes(pubkeyHex), otherB = hexToBytes(otherNameHex || '');
+  if (!nonceB || !pubkeyB || !otherB || otherB.length !== 32) return null;
+  const pre = new Uint8Array(BACKUP_DOMAIN_V3.length + actionB.length + nonceB.length + pubkeyB.length + 32);
+  let o = 0;
+  pre.set(BACKUP_DOMAIN_V3, o); o += BACKUP_DOMAIN_V3.length;
+  pre.set(actionB, o); o += actionB.length;
+  pre.set(nonceB, o); o += nonceB.length;
+  pre.set(pubkeyB, o); o += pubkeyB.length;
+  pre.set(otherB, o);
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', pre));
+}
+
+// ── 0.26.0 (S76): A COPY'S NAME IS A HASH ───────────────────────────────────────────────────────────────────────────
+// Until 0.25.0 a copy was filed as `backup:<the public key that signs for it>`. That key was the public key of the
+// wallet's Lightning seed (the public key review of 2026-12-07, finding 1). The copy's new name is
+// `bk:<sha256 of that public key>`, and the label stored inside it is that name. The registry has two doors that
+// change at different moments, so the name changes in three steps, set for each door by LIJ_BACKUP_NAMES:
+//   "key"  (the default; what a door runs the moment it gets this code) — the entry named by the key is the copy,
+//          exactly as in 0.25.0. Beside it a twin named by the hash is kept level and is read by /backup/exists only.
+//          A door still on 0.25.0 sees no difference.
+//   "both" — both entries are read and the one with the higher number is the copy; both are written; nothing is
+//          removed but by the wallet's own forget.
+//   "hash" — only the entry named by the hash is written; an entry named by a key is folded into it on sight and
+//          removed. The `bk:` entry is written again in that same request (one clock for both — the mirror's rule 1).
+// THE ORDER THAT MUST BE KEPT: no door is set to "hash" while another door is on "key" or on 0.25.0 (that door would
+// read a folded copy as "no copy"). "key" beside "both", and "both" beside "hash", are safe in every order of events.
+const BK_PREFIX = 'bk:';
+const BK_LEGACY_PREFIX = 'backup:';
+const backupMode = (env) => { const m = String((env && env.LIJ_BACKUP_NAMES) || '').toLowerCase(); return (m === 'both' || m === 'hash') ? m : 'key'; };
+async function backupName(pubkeyHex) {
+  const b = typeof pubkeyHex === 'string' ? hexToBytes(pubkeyHex.toLowerCase()) : null;
+  if (!b || b.length !== 33) return null;
+  return sha256Hex(b);
+}
+function backupParse(raw) {
+  if (!raw) return null;
+  try { const o = JSON.parse(raw); return (o && typeof o === 'object') ? o : null; } catch (_) { return null; }
+}
+// 0.27.0: A POINTER. When a wallet moves from its old backup key to its new one (/backup/moved, both keys sign) the
+// entry under the OLD name becomes { moved_to: <the new name> } and the copy lives under the new name alone. Every
+// request signed by the old key is then answered from, and written to, that one copy: a second phone on a build
+// from before engine v404 still gets the number of the newest copy, so its card comes up as before.
+const backupPointer = (rec) => (rec && typeof rec.moved_to === 'string' && /^[0-9a-f]{64}$/.test(rec.moved_to) && rec.encrypted_data === undefined) ? rec.moved_to : null;
+const backupSame = (a, b) => !!a && !!b && Number(a.version) === Number(b.version) && (a.fingerprint || null) === (b.fingerprint || null);
+// the copy held for this public key: { name, raw } — raw null when none is held. It also keeps the two entries as
+// the door's step says (the twin level; the fold), so the box's sweep is this same function over every entry.
+async function backupLoad(env, pubkeyHex) {
+  const name = await backupName(pubkeyHex);
+  if (!name) return { name: null, raw: null };
+  const mode = backupMode(env);
+  const rawNew = await env.LIJ_KV.get(BK_PREFIX + name, { cacheTtl: 30 });
+  const rawOld = await env.LIJ_KV.get(BK_LEGACY_PREFIX + pubkeyHex, { cacheTtl: 30 });
+  const recNew = backupParse(rawNew), recOld = backupParse(rawOld);
+  const relabel = (rec) => JSON.stringify(Object.assign({}, rec, { pubkey_hex: name }));
+  const target = mode === 'key' ? null : backupPointer(recNew);
+  if (target) {   // 0.27.0: this key has moved — the copy is the one under the name it points to
+    if (rawOld) await env.LIJ_KV.delete(BK_LEGACY_PREFIX + pubkeyHex);   // an entry named by the moved key is never the copy
+    const rawT = await env.LIJ_KV.get(BK_PREFIX + target, { cacheTtl: 30 });
+    const recT = backupParse(rawT);
+    return { name: target, raw: (recT && !backupPointer(recT)) ? rawT : null, alias: true };
+  }
+  if (mode === 'key') {
+    if (recOld) { if (!backupSame(recNew, recOld)) await env.LIJ_KV.put(BK_PREFIX + name, relabel(recOld)); }
+    else if (rawNew && !rawOld) await env.LIJ_KV.delete(BK_PREFIX + name);   // forgotten at a 0.25.0 door: the twin goes too
+    return { name, raw: rawOld || null };   // as 0.25.0 answered, byte for byte
+  }
+  const oldWins = !!recOld && (!recNew || Number(recOld.version) >= Number(recNew.version));
+  if (mode === 'both') {
+    if (oldWins && !backupSame(recNew, recOld)) await env.LIJ_KV.put(BK_PREFIX + name, relabel(recOld));
+    return { name, raw: oldWins ? rawOld : (recNew ? rawNew : null) };
+  }
+  // "hash"
+  let raw = recNew ? rawNew : null;
+  if (rawOld) {
+    if (oldWins) raw = relabel(recOld);
+    if (raw) await env.LIJ_KV.put(BK_PREFIX + name, raw);   // written again with this request's clock, then the removal
+    await env.LIJ_KV.delete(BK_LEGACY_PREFIX + pubkeyHex);
+  }
+  return { name, raw };
+}
+async function backupStore(env, pubkeyHex, name, rec, alias) {
+  // the entry named by the key first: if the second write is lost, every door still reads the new copy
+  // (0.27.0: not for a key that has moved — its writes go to the one copy under the new name)
+  if (backupMode(env) !== 'hash' && !alias) await env.LIJ_KV.put(BK_LEGACY_PREFIX + pubkeyHex, JSON.stringify(Object.assign({}, rec, { pubkey_hex: pubkeyHex })));
+  await env.LIJ_KV.put(BK_PREFIX + name, JSON.stringify(Object.assign({}, rec, { pubkey_hex: name })));
+}
+async function backupDrop(env, pubkeyHex) {
+  const name = await backupName(pubkeyHex);
+  const hadOld = !!(await env.LIJ_KV.get(BK_LEGACY_PREFIX + pubkeyHex, { cacheTtl: 30 }));
+  const recNew0 = name ? backupParse(await env.LIJ_KV.get(BK_PREFIX + name, { cacheTtl: 30 })) : null;
+  const target = backupMode(env) === 'key' ? null : backupPointer(recNew0);
+  if (target) {   // 0.27.0: a forget signed by a key that has moved removes the one copy; the pointer stays
+    if (hadOld) await env.LIJ_KV.delete(BK_LEGACY_PREFIX + pubkeyHex);
+    const recT = backupParse(await env.LIJ_KV.get(BK_PREFIX + target, { cacheTtl: 30 }));
+    const hadT = !!recT && !backupPointer(recT);
+    if (hadT) await env.LIJ_KV.delete(BK_PREFIX + target);
+    return hadT;
+  }
+  const hadNew = !!recNew0;
+  if (hadOld || backupMode(env) !== 'hash') await env.LIJ_KV.delete(BK_LEGACY_PREFIX + pubkeyHex);   // "key"/"both": the removal is left on record, as 0.25.0 left it
+  if (hadNew) await env.LIJ_KV.delete(BK_PREFIX + name);
+  return backupMode(env) === 'key' ? hadOld : (hadOld || hadNew);
+}
+async function backupChalDrop(env, pubkeyHex, nonce) {
+  await env.LIJ_KV.delete(`bkpchal:${pubkeyHex}:${nonce}`);
+  const name = await backupName(pubkeyHex);
+  if (name) await env.LIJ_KV.delete(`bkpchal:${name}:${nonce}`);
+}
+
 async function verifyBackupAuth(env, action, pubkeyHex, nonce, sigHex, bind) {
   if (!pubkeyHex || !nonce || !sigHex) return false;
   if (typeof nonce !== 'string' || !/^[0-9a-f]{64}$/.test(nonce)) return false;
-  const stored = await env.LIJ_KV.get(`bkpchal:${pubkeyHex}:${nonce}`);   // 0.14.0 (K4): keyed by nonce — nobody overwrites another wallet's open challenge
+  const stored = (await env.LIJ_KV.get(`bkpchal:${pubkeyHex}:${nonce}`)) || (await env.LIJ_KV.get(`bkpchal:${await backupName(pubkeyHex)}:${nonce}`));   // 0.26.0: asked for by the key (GET) or by the name (POST)   // 0.14.0 (K4): keyed by nonce — nobody overwrites another wallet's open challenge
   if (!stored || stored !== nonce) return false;
-  const digest = bind ? await backupDigestV2(action, nonce, pubkeyHex, bind.fingerprint, bind.version) : await backupDigest(action, nonce, pubkeyHex);
+  const digest = (bind && bind.move) ? await backupDigestMove(nonce, pubkeyHex, bind.move) : bind ? await backupDigestV2(action, nonce, pubkeyHex, bind.fingerprint, bind.version) : await backupDigest(action, nonce, pubkeyHex);
   const sig = hexToBytes(sigHex);
   const pub = hexToBytes(pubkeyHex);
   if (!digest || !sig || !pub) return false;
@@ -693,7 +809,7 @@ export default {
     // ── Health check ─────────────────────────────────────────────────────────
 
     if (path === '/health' && method === 'GET') {
-      return json({ ok: true, service: 'lij-worker', version: '0.25.0' });   /* 0.24.0: the rpc list (lijox-register:v7) — the provider's signed word that it takes requests inside the Lightning connection · 0.23.0: a refused upload names the copy held; the registry's record of accepted uploads · 0.22.0: the chan_confs block (lijox-register:v6) · 0.21.0: the tower block (lijox-register:v5) */   // 0.8.0: filter_url / filter_sp · 0.9.0: /backup/meta · 0.10.0: the copy's fingerprint · 0.11.0: the tatara block (lijox-register:v3) · 0.12.0: the channel list its own · 0.12.1: close_sizes gone · 0.13.0: the routes list (lijox-register:v4) · 0.14.0: Kimi round 2 — the shape rules, the cursor, the per-nonce challenge, the freshness rules, the caps · 0.15.0: the signed name transfer (K1), cacheTtl 30 on the backup reads (K2), /lsps1/channel retired (K11) · 0.16.0: the per-address rate limit (K3/K8 — 60/min registry writes, 300/min the other writes) · 0.17.0: Phase C — the clock on every write, the tombstone on every delete, the signed /mirror/* routes for the box's door · 0.18.0: the push's proof binds the copy (lij-backup-v2 — K6a; v1 taken this one release) · 0.17.1: the lnurlp lookup's redirect mode 'manual' (Workers throws on 'error' — every lookup answered 502 from 0.14.0 to 0.17.0) · 0.19.0: the state kit's door /lsp-state (S66, box recovery v0.1 — the SCB door's twin, its own keys, 20 MB)
+      return json({ ok: true, service: 'lij-worker', version: '0.27.1' });   /* 0.24.0: the rpc list (lijox-register:v7) — the provider's signed word that it takes requests inside the Lightning connection · 0.23.0: a refused upload names the copy held; the registry's record of accepted uploads · 0.22.0: the chan_confs block (lijox-register:v6) · 0.21.0: the tower block (lijox-register:v5) */   // 0.8.0: filter_url / filter_sp · 0.9.0: /backup/meta · 0.10.0: the copy's fingerprint · 0.11.0: the tatara block (lijox-register:v3) · 0.12.0: the channel list its own · 0.12.1: close_sizes gone · 0.13.0: the routes list (lijox-register:v4) · 0.14.0: Kimi round 2 — the shape rules, the cursor, the per-nonce challenge, the freshness rules, the caps · 0.15.0: the signed name transfer (K1), cacheTtl 30 on the backup reads (K2), /lsps1/channel retired (K11) · 0.16.0: the per-address rate limit (K3/K8 — 60/min registry writes, 300/min the other writes) · 0.17.0: Phase C — the clock on every write, the tombstone on every delete, the signed /mirror/* routes for the box's door · 0.18.0: the push's proof binds the copy (lij-backup-v2 — K6a; v1 taken this one release) · 0.17.1: the lnurlp lookup's redirect mode 'manual' (Workers throws on 'error' — every lookup answered 502 from 0.14.0 to 0.17.0) · 0.19.0: the state kit's door /lsp-state (S66, box recovery v0.1 — the SCB door's twin, its own keys, 20 MB)
     }
 
     // ── LSP Registry ─────────────────────────────────────────────────────────
@@ -1032,6 +1148,83 @@ export default {
       return json({ nonce, expires_in: 120 });
     }
 
+    // 0.26.0 (S76, DP 2026-12-07 "Go on repairs as recommended" / "go on the three rounds" — docs/design/public-keys/
+    // public-keys-repair-r1.md, -r2.md): THE SAME CHALLENGE, ASKED FOR BY THE COPY'S NAME IN THE BODY. The name is
+    // sha256 of the backup public key (64 hex). Nothing of a key is in the address. The requests that follow carry the
+    // public key in their body as before — a signature cannot be checked without it.
+    if (path === '/backup/challenge' && method === 'POST') {
+      { const lim = await rateLimited(env, 'RL_WRITE', request); if (lim) return lim; }
+      if (tooLarge(request, 64 * 1024)) return err('body exceeds the 64 KB cap', 413);
+      let body;
+      try { body = await request.json(); } catch (_) { return err('Invalid JSON'); }
+      const id = String((body && body.id) || '').toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(id)) return err('Missing or invalid id');
+      const nonce = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      await env.LIJ_KV.put(`bkpchal:${id}:${nonce}`, nonce, { expirationTtl: 120 });
+      return json({ nonce, expires_in: 120 });
+    }
+
+    // 0.27.0 (S76, DP 2026-12-07 13:50 "Go on F" — docs/design/public-keys/public-keys-repair-r3.md): A WALLET MOVES
+    // FROM ITS OLD BACKUP KEY TO ITS NEW ONE. Both keys sign (backupDigestMove). The store then keeps ONE copy, under
+    // the new name, and a pointer under the old name. No copy is uploaded: the bytes, the number, the fingerprint and
+    // the record of accepted uploads are the ones held. Taken only by a door on step "hash" (a door on "key" or
+    // "both" answers 409 and the wallet goes on under its old key).
+    if (path === '/backup/moved' && method === 'POST') {
+      { const lim = await rateLimited(env, 'RL_WRITE', request); if (lim) return lim; }
+      if (tooLarge(request, 64 * 1024)) return err('body exceeds the 64 KB cap', 413);
+      let body;
+      try { body = await request.json(); } catch (_) { return err('Invalid JSON'); }
+      const o = (body && body.old) || {}, n = (body && body.new) || {};
+      const oldName = await backupName(o.pubkey_hex), newName = await backupName(n.pubkey_hex);
+      if (!oldName || !newName || oldName === newName) return err('Missing or invalid old / new pubkey_hex');
+      if (backupMode(env) !== 'hash') return json({ error: 'this door does not take a move yet', mode: backupMode(env) }, 409);
+      if (!(await verifyBackupAuth(env, 'backup-move', o.pubkey_hex, o.nonce, o.signature, { move: newName }))
+          || !(await verifyBackupAuth(env, 'backup-move', n.pubkey_hex, n.nonce, n.signature, { move: oldName }))) {
+        return err('Invalid signature or expired challenge', 401);
+      }
+      await backupChalDrop(env, o.pubkey_hex, o.nonce);
+      await backupChalDrop(env, n.pubkey_hex, n.nonce);
+      const heldOld = await backupLoad(env, o.pubkey_hex);   // on "hash" this also folds an entry named by the old key
+      if (heldOld.alias) {
+        if (heldOld.name === newName) return json({ ok: true, moved: true, already: true });
+        return json({ error: 'this key has already moved to another name' }, 409);
+      }
+      const heldNew = await backupLoad(env, n.pubkey_hex);
+      if (heldNew.alias) return json({ error: 'the new key has itself moved' }, 409);
+      const recO = backupParse(heldOld.raw), recN = backupParse(heldNew.raw);
+      // the copy that stands: the old key's, unless the new name already holds a higher number
+      if (recO && (!recN || Number(recO.version) > Number(recN.version))) {
+        await env.LIJ_KV.put(BK_PREFIX + newName, JSON.stringify(Object.assign({}, recO, { pubkey_hex: newName })));
+      }
+      await env.LIJ_KV.put(BK_PREFIX + oldName, JSON.stringify({ moved_to: newName, moved_at: Date.now() }));
+      const stands = (recO && (!recN || Number(recO.version) > Number(recN.version))) ? recO : recN;
+      return json({ ok: true, moved: true, version: stands ? (Number(stands.version) || 0) : null });
+    }
+
+    // 0.26.0: IS A COPY HELD UNDER THIS NAME — yes or no, by the name alone. A wallet restored from its 12 words asks
+    // this with sha256 of its OLD backup key before it uses that key: a wallet whose old key never named a copy never
+    // sends it anywhere.
+    if (path === '/backup/exists' && method === 'POST') {
+      { const lim = await rateLimited(env, 'RL_WRITE', request); if (lim) return lim; }
+      if (tooLarge(request, 64 * 1024)) return err('body exceeds the 64 KB cap', 413);
+      let body;
+      try { body = await request.json(); } catch (_) { return err('Invalid JSON'); }
+      const id = String((body && body.id) || '').toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(id)) return err('Missing or invalid id');
+      const recE = backupParse(await env.LIJ_KV.get(BK_PREFIX + id, { cacheTtl: 30 }));
+      return json({ found: !!recE && !backupPointer(recE), moved: !!backupPointer(recE), ready: backupMode(env) === 'hash' });   // 0.27.0: moved = this name points to another · 0.27.1: ready = this door takes a move (a "no" from a door that is not ready does not mean there is nothing to move)
+    }
+
+    // 0.26.0: HOW THE COPIES ARE NAMED IN THIS DOOR'S STORE — counts only. `by_key`: entries named by a public key;
+    // `by_hash`: entries named by its hash; `unnamed`: entries named by a key that have no entry named by its hash yet.
+    if (path === '/backup/names' && method === 'GET') {
+      { const lim = await rateLimited(env, 'RL_WRITE', request); if (lim) return lim; }   // it lists the store: the same limit as a write
+      const byKey = await kvListAll(env, BK_LEGACY_PREFIX), byHash = new Set(await kvListAll(env, BK_PREFIX));
+      let unnamed = 0;
+      for (const k of byKey) { const n = await backupName(k.slice(BK_LEGACY_PREFIX.length)); if (!n || !byHash.has(BK_PREFIX + n)) unnamed++; }
+      return json({ ok: true, mode: backupMode(env), by_key: byKey.length, by_hash: byHash.size, unnamed });
+    }
+
     if (path === '/backup' && method === 'POST') {
       { const lim = await rateLimited(env, 'RL_WRITE', request); if (lim) return lim; }   // 0.16.0: 300/min per address
       if (tooLarge(request, 8 * 1024 * 1024)) return err('body exceeds the 8 MB cap', 413);   // 0.14.0 (K8)
@@ -1063,15 +1256,17 @@ export default {
       if (!(await verifyBackupAuth(env, 'backup-push', pubkey_hex, nonce, signature, authV === 2 ? { fingerprint, version: blob.version } : null))) {
         return err('Invalid signature or expired challenge', 401);
       }
-      if (blob.pubkey_hex !== pubkey_hex) {
+      const held0 = await backupLoad(env, pubkey_hex);   // 0.27.0: read once, used for the label and for the copy held
+      if (blob.pubkey_hex !== pubkey_hex && blob.pubkey_hex !== (await backupName(pubkey_hex)) && !(held0.alias && blob.pubkey_hex === held0.name)) {   // 0.26.0: a copy's label is its name (sha256 of the key) or, from an engine before v404, the key
         return err('blob pubkey_hex does not match authenticated pubkey', 400);
       }
-      const existing = await env.LIJ_KV.get(`backup:${pubkey_hex}`, { cacheTtl: 30 });   // 0.15.0 (K2): the shortest edge cache — a write elsewhere shows within 30 s, not 60
+      const held = held0;   // 0.26.0: the newer of the entry named by the hash and the entry named by the key
+      const existing = held.raw;   // 0.15.0 (K2): the shortest edge cache — a write elsewhere shows within 30 s, not 60
       let acceptedBefore = [];   // 0.23.0
       if (existing) {
         const prev = JSON.parse(existing);
         if (prev.version === blob.version && fingerprint && prev.fingerprint === fingerprint) {
-          await env.LIJ_KV.delete(`bkpchal:${pubkey_hex}:${nonce}`);
+          await backupChalDrop(env, pubkey_hex, nonce);
           return json({ ok: true, version: blob.version, repeat: true, fingerprint });
         }
         if (prev.version >= blob.version) {
@@ -1095,8 +1290,8 @@ export default {
       // 0.23.0: this upload joins the registry's record of accepted uploads (see acceptedList); a copy without a
       // fingerprint is stored as before and the record is carried on unchanged
       const accepted = fingerprint ? acceptedBefore.concat([{ v: blob.version, fp: fingerprint, at: Date.now() }]).slice(-ACCEPTED_KEEP) : acceptedBefore;
-      await env.LIJ_KV.put(`backup:${pubkey_hex}`, JSON.stringify(fingerprint ? { ...blob, fingerprint, accepted } : { ...blob, accepted }));
-      await env.LIJ_KV.delete(`bkpchal:${pubkey_hex}:${nonce}`);
+      await backupStore(env, pubkey_hex, held.name, fingerprint ? { ...blob, fingerprint, accepted } : { ...blob, accepted }, held.alias);
+      await backupChalDrop(env, pubkey_hex, nonce);
       return json({ ok: true, version: blob.version, fingerprint });
     }
 
@@ -1118,9 +1313,9 @@ export default {
       if (!(await verifyBackupAuth(env, 'backup-read', pubkey_hex, nonce, signature))) {
         return err('Invalid signature or expired challenge', 401);
       }
-      await env.LIJ_KV.delete(`bkpchal:${pubkey_hex}:${nonce}`);
+      await backupChalDrop(env, pubkey_hex, nonce);
 
-      const raw = await env.LIJ_KV.get(`backup:${pubkey_hex}`, { cacheTtl: 30 });   // 0.15.0 (K2)
+      const raw = (await backupLoad(env, pubkey_hex)).raw;   // 0.15.0 (K2)
       if (!raw) {
         return json({ found: false }, 404);
       }
@@ -1148,8 +1343,8 @@ export default {
       if (!(await verifyBackupAuth(env, 'backup-read', pubkey_hex, nonce, signature))) {
         return err('Invalid signature or expired challenge', 401);
       }
-      await env.LIJ_KV.delete(`bkpchal:${pubkey_hex}:${nonce}`);
-      const raw = await env.LIJ_KV.get(`backup:${pubkey_hex}`, { cacheTtl: 30 });   // 0.15.0 (K2)
+      await backupChalDrop(env, pubkey_hex, nonce);
+      const raw = (await backupLoad(env, pubkey_hex)).raw;   // 0.15.0 (K2)
       if (!raw) return json({ found: false });
       let b = {};
       try { b = JSON.parse(raw) || {}; } catch (_) { b = {}; }
@@ -1179,9 +1374,8 @@ export default {
       if (!(await verifyBackupAuth(env, 'backup-forget', pubkey_hex, nonce, signature))) {
         return err('Invalid signature or expired challenge', 401);
       }
-      await env.LIJ_KV.delete(`bkpchal:${pubkey_hex}:${nonce}`);
-      const existed = !!(await env.LIJ_KV.get(`backup:${pubkey_hex}`, { cacheTtl: 30 }));   // 0.15.0 (K2)
-      await env.LIJ_KV.delete(`backup:${pubkey_hex}`);
+      await backupChalDrop(env, pubkey_hex, nonce);
+      const existed = await backupDrop(env, pubkey_hex);   // 0.15.0 (K2)
       return json({ ok: true, existed });
     }
 
@@ -1195,4 +1389,4 @@ export default {
 };
 // Named exports for the local sign\xe2\x86\x94verify gate (test-register-sig.mjs).
 // The Workers runtime uses only the default export; these are inert there.
-export { cleanChanConfs, cleanRpc, canonicalRegisterMsg, canonicalUnregisterMsg, verifyLndSignedRegistration, zbase32Decode, canonicalScbPush, canonicalScbGet, canonicalStatePush, canonicalStateGet, STATE_KIT_MAX_BYTES, cleanFilterUrl, cleanTatara, cleanRoutes, cleanTower, TOWER_KEYS, TATARA_FIELDS, ROUTE_REACH };
+export { backupLoad, backupName, backupMode, backupPointer, cleanChanConfs, cleanRpc, canonicalRegisterMsg, canonicalUnregisterMsg, verifyLndSignedRegistration, zbase32Decode, canonicalScbPush, canonicalScbGet, canonicalStatePush, canonicalStateGet, STATE_KIT_MAX_BYTES, cleanFilterUrl, cleanTatara, cleanRoutes, cleanTower, TOWER_KEYS, TATARA_FIELDS, ROUTE_REACH };

@@ -31,7 +31,11 @@ namespace_id = "1002"
   period = 60
 
 # 0.17.0 (S63, Phase C): the box's mirror key — its PUBKEY (66 hex), printed by lij-registry at its first boot on the
-# UM890 ("lij-registry: mirror pubkey …"). Empty = the mirror routes answer 503 and the worker runs as before. The
+# box ("lij-registry: mirror pubkey …"). Empty = the mirror routes answer 503 and the worker runs as before. The
 # private half is born on the box (/srv/lij-registry/mirror.key) and never leaves it.
 [vars]
 LIJ_MIRROR_PUBKEY = "029c69fc8eee989bd30661c2a644b11e4f06e290393803fca5e88fb12d1b35b938"
+# 0.26.0 (S76): how a wallet's cloud copy is named in the store — "key" (as 0.25.0, with a twin named by a hash),
+# "both", "hash". The steps and their order are in src/index.js ("A COPY'S NAME IS A HASH"). Never "hash" while the
+# other door is on "key".
+LIJ_BACKUP_NAMES = "hash"

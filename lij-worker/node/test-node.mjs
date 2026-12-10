@@ -53,6 +53,7 @@ function regBody(kp, ts) {
 const nameMsg = (kind, name, pk, ts) => 'lijox-name:v1:' + [kind, name, pk, String(ts)].map(encodeURIComponent).join(':');
 const nameOp = (kp, kind, name) => { const ts = nowS(); const b = { name, lsp_pubkey: kp.pub, ts }; b.signature = lndSign(kp.priv, nameMsg(kind, name, kp.pub, ts)); return b; };
 const wpriv = randomBytes(32), wpub = hex(secp.getPublicKey(wpriv, true));
+const wname = createHash('sha256').update(secp.getPublicKey(wpriv, true)).digest('hex');   // 0.26.0: the copy's name
 const bdigest = (action, nonce, pk) => createHash('sha256').update(Buffer.concat([Buffer.from('lij-backup-v1'), Buffer.from(action), Buffer.from(nonce, 'hex'), Buffer.from(pk, 'hex')])).digest();
 const signedWith = (action, nonce) => ({ pubkey_hex: wpub, nonce, signature: hex(secp.sign(bdigest(action, nonce, wpub), wpriv).toCompactRawBytes()) });
 const copy = (v, bytes) => ({ pubkey_hex: wpub, version: v, saved_at_ms: Date.now(), encrypted_data: bytes || [v, v, v] });
@@ -175,7 +176,7 @@ check(r.status === 200, 'A claims bob at the worker door', r.json);
 r = await Wc('POST', '/backup', Object.assign(signedWith('backup-push', await chal(WURL)), { blob: copy(5) }));
 check(r.status === 200 && r.json.version === 5, 'a copy v5 lands at the worker door (newer than the forget)', r.json);
 n = await reg.reconciler.cycle();
-check(n.pulled === 2 && (await reg.store.get('name:bob', 'json')).lsp_pubkey === A.pub && (await reg.store.get('backup:' + wpub, 'json')).version === 5, 'the cycle pulls bob and the copy v5 to the box', n);
+check(n.pulled === 3 && (await reg.store.get('name:bob', 'json')).lsp_pubkey === A.pub && (await reg.store.get('backup:' + wpub, 'json')).version === 5 && (await reg.store.get('bk:' + wname, 'json')).version === 5, 'the cycle pulls bob and the copy v5 to the box (0.26.0: with its twin named by the hash)', n);
 check((await reg.store.getWithMetadata('name:bob')).metadata.c === wkv.store.get('name:bob').meta.c, 'a pulled key keeps the writer\'s clock', null);
 // a release at the worker → gone on the box, with a tombstone
 r = await Wc('POST', '/names/release', nameOp(A, 'release', 'bob'));
@@ -186,16 +187,16 @@ check(n.deleted_here === 1 && (await reg.store.get('name:bob')) === null && (awa
 r = await B('POST', '/backup', Object.assign(signedWith('backup-push', await chal(BURL)), { blob: copy(6) }));
 check(r.status === 200 && r.json.version === 6, 'a copy v6 lands on the box (v5 was there from the worker)', r.json);
 n = await reg.reconciler.cycle();
-check(n.pushed === 1 && JSON.parse(new TextDecoder().decode(wkv.store.get('backup:' + wpub).v)).version === 6, 'the worker now holds v6', n);
+check(n.pushed === 2 && JSON.parse(new TextDecoder().decode(wkv.store.get('backup:' + wpub).v)).version === 6 && JSON.parse(new TextDecoder().decode(wkv.store.get('bk:' + wname).v)).version === 6, 'the worker now holds v6 (0.26.0: both entries)', n);
 r = await B('POST', '/backup/forget', signedWith('backup-forget', await chal(BURL)));
 n = await reg.reconciler.cycle();
-check(r.status === 200 && n.deleted_there === 1 && !wkv.store.has('backup:' + wpub) && wkv.store.has('tomb:backup:' + wpub), 'a forget on the box deletes at the worker', n);
+check(r.status === 200 && n.deleted_there === 2 && !wkv.store.has('backup:' + wpub) && wkv.store.has('tomb:backup:' + wpub) && !wkv.store.has('bk:' + wname), 'a forget on the box deletes at the worker (0.26.0: both entries)', n);
 // a copy older than the tombstone pushed at the worker is refused there (the tombstone is newer): the engine's own
 // push of a NEW copy after a forget is newer and lands on both
 r = await Wc('POST', '/backup', Object.assign(signedWith('backup-push', await chal(WURL)), { blob: copy(1) }));
 check(r.status === 200, 'after a forget the wallet starts again at v1 — the worker accepts it (no stored copy)', r.json);
 n = await reg.reconciler.cycle();
-check(n.pulled === 1 && (await reg.store.get('backup:' + wpub, 'json')).version === 1, 'and the box pulls it (the value is newer than the tombstone)', n);
+check(n.pulled === 2 && (await reg.store.get('backup:' + wpub, 'json')).version === 1 && (await reg.store.get('bk:' + wname, 'json')).version === 1, 'and the box pulls it (the value is newer than the tombstone; 0.26.0: both entries)', n);
 // an unregister: the record goes, the 20-min lspgone travels with its expiry
 const uts = nowS() + 2;
 r = await B('POST', '/lsps/unregister', { pubkey: A.pub, ts: uts, signature: lndSign(A.priv, canonicalUnregisterMsg(A.pub, uts)) }, { 'x-forwarded-for': '198.51.100.7' });   // its own address: the registration bucket (3/min here) is spent
@@ -210,7 +211,7 @@ check(n.deleted_there === 1 && n.pushed === 1 && !wkv.store.has('lsp:' + A.pub) 
   check(r.status === 200 && r.json.version === 2, 'a 300 KB copy v2 lands at the worker door', r.json);
   n = await reg.reconciler.cycle();
   const got = await reg.store.get('backup:' + wpub, 'json');
-  check(n.pulled === 1 && got && got.version === 2 && got.encrypted_data.length === bytes.length && got.encrypted_data[1000] === bytes[1000], 'the mirror pulls it whole (the mirror is not under the client body cap)', n);
+  check(n.pulled === 2 && got && got.version === 2 && got.encrypted_data.length === bytes.length && got.encrypted_data[1000] === bytes[1000], 'the mirror pulls it whole (the mirror is not under the client body cap)', n);
 }
 
 // ── the export: an empty second box against the same worker ──
@@ -248,6 +249,27 @@ let threw = false; try { await fsStore.put('a'.repeat(300), 'x'); } catch (_) { 
 check(threw, 'a key too long for a file name is refused', null);
 const tombExp = (await reg.store.entries()).find((x) => x.name === 'tomb:name:bob');
 check(tombExp && Math.abs(tombExp.expiration - (nowS() + TOMB_TTL_S)) <= 5, 'a tombstone in the file store expires in 7 days', tombExp);
+
+// ── 0.26.0: THE NAMES' SWEEP on the box's own store (the worker's backupLoad over every entry named by a key) ──
+{
+  const d3 = path.join(root, 'box3');
+  const mk = async (mode) => startRegistry({ dir: d3, port: 0, host: 'registry3.test', mirrorOff: true, backupNames: mode, log: () => {} });
+  const sp = randomBytes(32), spub = hex(secp.getPublicKey(sp, true)), sname = createHash('sha256').update(secp.getPublicKey(sp, true)).digest('hex');
+  let r3 = await mk('');
+  await r3.store.put('backup:' + spub, JSON.stringify({ pubkey_hex: spub, version: 9, encrypted_data: [1, 2, 3] }), { metadata: { c: 5 } });
+  let seen = await r3.namesSweep();
+  let tw = await r3.store.get('bk:' + sname, 'json');
+  check(seen === 1 && tw && tw.version === 9 && tw.pubkey_hex === sname && (await r3.store.get('backup:' + spub)) !== null, 'the sweep on "key": the entry named by a key gets its twin named by the hash and stays', [seen, tw]);
+  await r3.close();
+  r3 = await mk('both');
+  await r3.namesSweep();
+  check((await r3.store.get('backup:' + spub)) !== null && (await r3.store.get('bk:' + sname, 'json')).version === 9, 'the sweep on "both": nothing is removed');
+  await r3.close();
+  r3 = await mk('hash');   // the sweep runs at the start
+  const tomb = await r3.store.getWithMetadata('tomb:backup:' + spub), twm = await r3.store.getWithMetadata('bk:' + sname, 'json');
+  check((await r3.store.get('backup:' + spub)) === null && twm.value && twm.value.version === 9 && tomb.value !== null && tomb.metadata && twm.metadata && tomb.metadata.c === twm.metadata.c && tomb.metadata.c > 5, 'the sweep on "hash", at the start: every entry named by a key is folded and removed, one clock for the entry and the removal', [twm.metadata, tomb.metadata]);
+  await r3.close();
+}
 
 await reg.close(); await reg2.close();
 await new Promise((r2) => W.close(r2)); await new Promise((r2) => stub.close(r2));

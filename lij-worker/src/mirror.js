@@ -12,7 +12,7 @@
 //      here" from "never arrived" — a value newer than the tombstone wins; a tombstone newer than the value deletes.
 //   3. WHAT IS NOT MIRRORED. `bkpchal:` — a door's open challenges are its own (each door mints its own nonces).
 //   4. THE RECORD GUARDS, beyond the clock: an `lsp:` record never rolls back to an older signed `ts` (0.14.0 K5),
-//      a `backup:` copy never to a lower number — the rules each door already applies to what wallets send.
+//      a `backup:` copy (0.26.0: and a `bk:` copy, the same copy named by a hash) never to a lower number — the rules each door already applies to what wallets send.
 //   5. THE SIGNATURE. The box drives the mirror (it pulls the worker's listing every 20 s and pushes or pulls what
 //      differs); the worker's /mirror/* routes accept the box's node-less secp256k1 key alone, named by its pubkey
 //      in wrangler.toml [vars] LIJ_MIRROR_PUBKEY (born on the box, never leaves it). The message signed:
@@ -64,7 +64,7 @@ export function recordAllows(key, incoming, stored) {
     if (key.startsWith('lsp:')) {
       const a = JSON.parse(dec(incoming)), b = JSON.parse(dec(stored));
       if (Number.isFinite(Number(b.ts)) && Number.isFinite(Number(a.ts)) && Number(a.ts) < Number(b.ts)) return false;
-    } else if (key.startsWith('backup:')) {
+    } else if (key.startsWith('backup:') || key.startsWith('bk:')) {   // 0.26.0: a copy named by the hash keeps the same rule
       const a = JSON.parse(dec(incoming)), b = JSON.parse(dec(stored));
       if (Number.isSafeInteger(b.version) && Number.isSafeInteger(a.version) && a.version < b.version) return false;
     }

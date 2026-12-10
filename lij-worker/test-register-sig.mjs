@@ -472,7 +472,7 @@ t('non-zbase32 chars rejected', !(await verifyLndSignedRegistration(pub, workerM
       let held = ''; try { held = readFileSync(FILE, 'utf8'); } catch (e) {}
       t('0.25.0: the table the wallet engine\'s copy of the signed text is tested against is the one this code makes (if this fails: node make-wallet-vectors.mjs, then change registry_check.rs until the engine\'s test passes)', held === '' ? (console.log('note: ' + FILE + ' is not in this checkout — nothing to compare'), true) : held === await makeVectors()); }
     r = await (await worker.fetch(new Request('https://lij-worker.test/health'), env, {})).json();
-    t('the version on /health is 0.25.0', r.version === '0.25.0', r);
+    t('the version on /health is 0.27.1', r.version === '0.27.1', r);
   }
 }
 

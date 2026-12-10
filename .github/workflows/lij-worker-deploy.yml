@@ -73,6 +73,14 @@ jobs:
         working-directory: lij-worker
         run: node test-round9.mjs
 
+      - name: A copy's name is a hash — key, both, hash; two doors one step apart agree (0.26.0 — a red here blocks deploy)
+        working-directory: lij-worker
+        run: node test-round10.mjs
+
+      - name: A wallet moves to its new backup key — one copy, a pointer under the old name, both keys sign (0.27.0 — a red here blocks deploy)
+        working-directory: lij-worker
+        run: node test-round11.mjs
+
       - name: The box's door (0.17.0, S63 — Phase C — the same code under Node with the file store, over HTTP; the two doors converge; the export; a red here blocks deploy)
         working-directory: lij-worker
         run: node node/test-node.mjs
